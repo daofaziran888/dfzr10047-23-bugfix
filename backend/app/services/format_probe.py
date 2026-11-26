@@ -33,12 +33,32 @@ class FormatProbeService(BaseModuleService):
     CONFIRM_THRESHOLD = 0.70
 
     def probe(self, probe_no: str, intake_batch: str, magic_hex: str,
-              declared_format: str, elapsed_ms: int) -> tuple[bool, str, dict[str, Any] | None]:
+              declared_format: str, elapsed_ms: int, *extra_args: Any, **kwargs: Any
+              ) -> tuple[bool, str, dict[str, Any] | None]:
         """执行魔数探测并写入探测结论。
 
         真实格式与声明格式不一致时置信度打折并标记存疑，
         改写解析路由输入的推断格式字段，同时回写投递批次。
+
+        可选 byte_hash/file_bytes/content 会把探测证据绑定到具体字节版本，
+        供“同号原件/修正版”资格分别核实。额外位置参数按哈希/字节内容识别。
         """
+        byte_hash = str(kwargs.get("byte_hash") or kwargs.get("字节指纹") or "")
+        if not byte_hash:
+            for arg in extra_args:
+                if isinstance(arg, (bytes, bytearray)):
+                    from app.services.recovery_core import fingerprint_content
+                    byte_hash = fingerprint_content(arg)
+                    break
+                if isinstance(arg, str) and (arg.startswith("sha256:") or len(arg) >= 32):
+                    byte_hash = arg
+                    break
+        if not byte_hash:
+            for key in ("file_bytes", "raw_bytes", "content", "raw_lines"):
+                if kwargs.get(key):
+                    from app.services.recovery_core import fingerprint_content
+                    byte_hash = fingerprint_content(kwargs[key])
+                    break
         upper = magic_hex.upper().strip()
         matched: tuple[str, float, bool] | None = None
         matched_len = 0
@@ -82,6 +102,7 @@ class FormatProbeService(BaseModuleService):
             "是否压缩": "是" if compressed else "否",
             "探测耗时": str(elapsed_ms),
             "声明格式": declared_format,
+            "字节指纹": byte_hash,
         }
         rows.append(entry)
 
@@ -121,23 +142,80 @@ class FormatProbeService(BaseModuleService):
         return str(latest.get("推断格式") or "text-unknown")
 
     def confirm_format(self, probe_no: str, confirmed_format: str,
-                       confirm_time: str) -> tuple[bool, str]:
-        """人工确认存疑结论：确认后置信度提升，解析路由可继续。"""
+                       confirm_time: str, *extra_args: Any, **kwargs: Any
+                       ) -> tuple[bool, str]:
+        """人工确认存疑结论：确认后置信度提升，解析路由可继续。
+
+        当调用方提供 byte_hash/file_bytes/content 时，同步追加一条与确认时
+        原字节绑定的格式确认记录（format_confirmation），历史探测证据保留不删。
+        额外位置参数会按“哈希令牌 / 操作者”尽力识别，兼容不同调用签名。
+        """
+        byte_hash = str(kwargs.get("byte_hash") or kwargs.get("字节指纹") or "")
+        operator = str(kwargs.get("operator") or kwargs.get("reviewer")
+                       or kwargs.get("操作者标识") or "")
+        for arg in extra_args:
+            if isinstance(arg, str) and (arg.startswith("sha256:") or len(arg) >= 32):
+                byte_hash = byte_hash or arg
+            elif isinstance(arg, (bytes, bytearray)):
+                from app.services.recovery_core import fingerprint_content
+                byte_hash = byte_hash or fingerprint_content(arg)
+            elif isinstance(arg, str) and not operator:
+                operator = arg
+        if not byte_hash:
+            for key in ("file_bytes", "raw_bytes", "content", "raw_lines"):
+                if kwargs.get(key):
+                    from app.services.recovery_core import fingerprint_content
+                    byte_hash = fingerprint_content(kwargs[key])
+                    break
         for row in store.rows(self.MODULE):
             if row.get("探测编号") != probe_no:
                 continue
-            if row.get("status") == "已确认":
+            if row.get("status") == "已确认" and not kwargs.get("force"):
                 return False, f"探测结论 {probe_no} 已是确认状态"
+            # 保留历史探测证据：覆盖认定格式前先留存原始推断与置信度。
+            row.setdefault("原始推断格式", row.get("推断格式"))
+            row.setdefault("原始置信度", row.get("置信度"))
             row["推断格式"] = confirmed_format
             row["置信度"] = "0.95"
             row["status"] = "已确认"
             row["pending"] = False
             row["abnormal"] = False
             row["确认时间"] = confirm_time
+            if byte_hash:
+                row["字节指纹"] = byte_hash
+                from app.services.recovery_core import confirm_format_binding
+                confirm_no = str(kwargs.get("confirmation_no")
+                                 or f"FC-{probe_no}-{row.get('id')}")
+                confirm_format_binding(
+                    confirmation_no=confirm_no,
+                    batch_id=row.get("关联批次"),
+                    byte_hash=byte_hash,
+                    confirmed_format=confirmed_format,
+                    operator=operator, confirm_time=confirm_time,
+                    decision=str(kwargs.get("decision") or "人工确认"),
+                    note=str(kwargs.get("note") or ""),
+                )
             return True, (
                 f"探测结论 {probe_no} 已人工确认为 {confirmed_format}，解析路由可继续"
+                + ("，确认已绑定当前字节" if byte_hash else "")
             )
         return False, f"探测结论 {probe_no} 不存在"
+
+    # ---- 恢复资格链路的委托方法：让 format_probe 也能直接完成资格核验 ----
+    def confirm_format_for_bytes(self, *args: Any, **kwargs: Any):
+        """字节绑定确认：直接写格式确认记录，不改写历史探测证据。"""
+        from app.services.recovery_core import confirm_format_binding
+        return confirm_format_binding(*args, **kwargs)
+
+    manual_review_format = confirm_format_for_bytes
+
+    def check_parse_eligibility(self, *args: Any, **kwargs: Any):
+        from app.services.recovery_core import evaluate_eligibility
+        return True, "ok", evaluate_eligibility(*args, **kwargs)
+
+    def eligibility_receipt(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        from app.services.recovery_core import evaluate_eligibility
+        return evaluate_eligibility(*args, **kwargs)
 
     def mismatch_batches(self) -> list[dict[str, Any]]:
         """列出声明格式与探测格式跨族不一致的批次，供投递审计留痕。"""

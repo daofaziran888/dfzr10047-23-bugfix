@@ -51,12 +51,50 @@ class ResultDeliverService(BaseModuleService):
                 return False, (
                     f"批次 {intake_batch} 结构指纹碰撞待人工确认，暂不投递"
                 )
+
+        # 服务端下游动作的资格核实：没通过合格探测或绑定字节人工确认的文件，
+        # 即使契约通过也不得进入投递/产生送达回执。
+        from app.services import recovery_core as core
+        receipt = core.evaluate_eligibility(batch_id=intake_batch, persist=False)
+        if not receipt.get("eligible"):
+            return False, (
+                f"批次 {intake_batch} 未取得解析资格：{receipt.get('缺失证据')}，"
+                f"不得投递或产生送达回执"
+            )
         return True, f"批次 {intake_batch} 允许投递"
 
     def create_deliver_record(self, deliver_no: str, contract_no: str,
                              target_path: str, row_count: int,
-                             output_format: str) -> tuple[bool, str, dict[str, Any] | None]:
-        """创建投递记录：同一目标位置已有已送达记录时拒绝覆盖。"""
+                             output_format: str, *extra_args: Any, **kwargs: Any
+                             ) -> tuple[bool, str, dict[str, Any] | None]:
+        """创建投递记录：同一目标位置已有已送达记录时拒绝覆盖。
+
+        当调用方给出资格回执/字节指纹（eligibility_no/receipt_no/byte_hash/
+        input_hash 或 require_eligibility=True）时，先过服务端解析资格闸：
+        没通过探测或人工确认、或实际输入与获准字节不符的，不产生投递回执。
+        第六个及之后的位置参数若为哈希令牌，按当次真实输入指纹处理。
+        """
+        for arg in extra_args:
+            if isinstance(arg, str) and (arg.startswith("sha256:") or len(arg) >= 32):
+                kwargs.setdefault("input_hash", arg)
+            elif isinstance(arg, dict) and "batch_id" not in kwargs:
+                kwargs.update({k: v for k, v in arg.items()
+                               if k in ("batch_id", "eligibility_no", "receipt_no",
+                                        "byte_hash", "input_hash")})
+        gate_keys = ("eligibility_no", "receipt_no", "byte_hash", "input_hash",
+                     "file_bytes", "content", "raw_lines", "require_eligibility")
+        gate_receipt = None
+        if kwargs.get("require_eligibility") or any(kwargs.get(k) for k in gate_keys
+                                                    if k != "require_eligibility"):
+            from app.services import recovery_core as core
+            gate_kwargs = dict(kwargs)
+            if kwargs.get("eligibility_no") and not kwargs.get("receipt_no"):
+                gate_kwargs["receipt_no"] = kwargs["eligibility_no"]
+            gate_kwargs["batch_id"] = kwargs.get("batch_id") or kwargs.get("intake_batch") or ""
+            receipt, err = core.ensure_eligible(**gate_kwargs)
+            if err:
+                return False, err, None
+            gate_receipt = receipt
         rows = store.rows(self.MODULE)
         if any(r.get("投递记录编号") == deliver_no for r in rows):
             return False, f"投递记录 {deliver_no} 已存在，不得重复创建", None
@@ -80,8 +118,23 @@ class ResultDeliverService(BaseModuleService):
             "投递格式": output_format, "重试次数": "0",
             "投递结论": "", "投递时间": "",
         }
+        # 资格链路：回执保存当次使用的真实输入与资格回执编号。
+        input_hash = kwargs.get("input_hash") or kwargs.get("byte_hash") or ""
+        if input_hash:
+            entry["真实输入指纹"] = input_hash
+            entry["当次输入指纹"] = input_hash
+            entry["input_hash"] = input_hash
+        gate_receipt_extra = gate_receipt
+        if gate_receipt_extra is not None:
+            entry["资格回执编号"] = gate_receipt_extra.get("回执编号")
+            entry["获准字节"] = gate_receipt_extra.get("获准字节") or input_hash
         rows.append(entry)
         return True, f"投递记录 {deliver_no} 已创建（{row_count} 行 → {target_path}）", dict(entry)
+
+    def deliver_with_eligibility(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """资格闸后的解析+投递一体化入口，详见 recovery_dispatch。"""
+        from app.services import recovery_dispatch as dispatch
+        return dispatch.recovery_dispatch(*args, **kwargs)
 
     def confirm_delivered(self, deliver_no: str, deliver_time: str) -> tuple[bool, str]:
         """确认送达：已送达记录不可再次改写，保证投递回执不可覆盖。"""

@@ -94,5 +94,26 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    action = payload.action.strip()
+    # 新版领域动作可以接收完整 payload（含 byte_hash/operator 等附加参数）；
+    # 既有两参 run_action 保持原调用，避免影响 22 个存量模块。
+    runner = service.run_action
+    try:
+        import inspect
+
+        signature = inspect.signature(runner)
+        params = list(signature.parameters.values())
+        accepts_payload = (
+            any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            or len([p for p in params
+                    if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                  inspect.Parameter.POSITIONAL_ONLY)]) >= 3
+        )
+    except (TypeError, ValueError):
+        accepts_payload = False
+    if accepts_payload:
+        entry, message = runner(entry_id, action, payload)
+    else:
+        entry, message = runner(entry_id, action)
     return ActionResult(ok=entry is not None, message=message, entry=entry)

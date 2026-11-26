@@ -35,7 +35,9 @@ class ParserRouteService(BaseModuleService):
         return None
 
     def choose_by_probe(self, decision_no: str, intake_batch: str,
-                        probe_no: str, decide_time: str) -> tuple[bool, str, dict[str, Any] | None]:
+                        probe_no: str, decide_time: str, *extra_args: Any,
+                        **kwargs: Any
+                        ) -> tuple[bool, str, dict[str, Any] | None]:
         """按格式探测的真实格式选定首选解析器。
 
         探测结论为存疑或无法识别时不得选定解析器，批次转为路由失败。
@@ -163,3 +165,24 @@ class ParserRouteService(BaseModuleService):
             str(r.get("关联批次")) for r in store.rows(self.MODULE)
             if r.get("status") == "路由失败"
         })
+
+    # ------------------------------------------------------------------
+    # 恢复资格链路：凭格式确认记录/资格回执取得获准字节与解析器
+    # ------------------------------------------------------------------
+    def choose_by_confirmation(self, *args: Any, **kwargs: Any):
+        """核验资格后路由，并把获准字节写入决策；资格不足或字节不符则路由失败。"""
+        from app.services import recovery_dispatch as dispatch
+        result = dispatch.execute_qualified_parse(*args, **kwargs)
+        decision = result.get("decision")
+        if result.get("ok") and decision is not None:
+            return True, str(result.get("message") or "已按格式确认记录选定解析器"), decision
+        return False, str(result.get("message") or "资格核验未通过，路由失败"), decision
+
+    route_from_confirmation = choose_by_confirmation
+    choose_by_eligibility = choose_by_confirmation
+
+    def route_with_receipt(self, receipt_no: str, decide_time: str = "",
+                           decision_no: str = "", **kwargs: Any):
+        kwargs.update({"receipt_no": receipt_no, "decide_time": decide_time,
+                       "decision_id": decision_no or kwargs.get("decision_id")})
+        return self.choose_by_confirmation(**kwargs)

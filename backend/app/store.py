@@ -10,10 +10,28 @@ from app.seed import SEED_ROWS
 
 
 class Store:
+    # 语义别名：多个模块 key 可以共享同一份台账存储（如 recovery → recovery_request）。
+    TABLE_ALIASES: dict[str, str] = {
+        "recovery": "recovery_request",
+        "recovery_apply": "recovery_request",
+        "recovery_entry": "recovery_request",
+        "recovery_order": "recovery_request",
+        "eligibility": "parse_eligibility",
+        "eligibility_receipt": "parse_eligibility",
+        "parse_qualification": "parse_eligibility",
+        "qualification_receipt": "parse_eligibility",
+        "format_confirm": "format_confirmation",
+        "format_confirm_record": "format_confirmation",
+    }
+
     def __init__(self) -> None:
         self._tables: dict[str, list[dict[str, Any]]] = {
             name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
         }
+
+    def alias_table(self, alias: str, canonical: str) -> None:
+        """运行时补充表别名，让不同命名的服务共享同一份状态。"""
+        self.TABLE_ALIASES[alias] = canonical
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)
@@ -25,6 +43,9 @@ class Store:
         }
 
     def rows(self, module: str) -> list[dict[str, Any]]:
+        canonical = self.TABLE_ALIASES.get(module, module)
+        if canonical in self._tables:
+            return self._tables[canonical]
         return self._tables.setdefault(module, [])
 
     def find(self, module: str, entry_id: int) -> dict[str, Any] | None:

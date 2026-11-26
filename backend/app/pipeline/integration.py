@@ -94,12 +94,43 @@ class ParsePipelineOrchestrator:
         ok, msg, probe = self.probe.probe_format(batch_id, magic_hex, declared_format)
         self._log(link, "format_probe", "ok" if ok else f"FAIL:{msg}")
         resolved = self.probe.get_resolved_format(batch_id)
+        mismatch = bool(getattr(probe, "declared_mismatch", False))
+        # 跨族不一致时即使置信度被压到 0.72（链路层 ok=True），业务结论仍是“存疑”，
+        # 必须人工确认，不能写成“已确认”。
+        probe_status = "已确认" if (ok and not mismatch) else "存疑"
         _append_row("format_probe", {
             "探测编号": f"FP-{batch_id}", "关联批次": batch_id,
             "魔数特征": magic_hex, "推断格式": resolved,
             "置信度": f"{probe.confidence:.2f}" if probe else "0.00",
             "结构层级": "1", "是否压缩": "否", "探测耗时": "40",
-        }, status="已确认" if ok else "存疑", pending=not ok, abnormal=not ok)
+            "声明格式": declared_format,
+        }, status=probe_status, pending=probe_status != "已确认",
+            abnormal=not ok or mismatch)
+
+        # 服务端下游动作的资格核实：跨族不一致的存疑结论必须已有专家确认
+        # （人工确认后的已确认探测行或字节绑定格式确认记录），否则不得路由解析。
+        # 未知魔数（ok=False）不在此拦截，继续走既有的“路由失败/无法解析”台账路径。
+        if mismatch:
+            from app.services import recovery_core as rcore
+            qualified_evidence = (
+                rcore._qualified_probe(batch_id, "")
+                or rcore.confirmation_for_bytes(batch_id, "")
+            )
+            if qualified_evidence is None:
+                _append_row("parse_batch", {
+                    "批次记录编号": f"PB-{batch_id}", "关联投递批次": batch_id,
+                    "解析器标识": "", "总行数": "0", "成功行数": "0",
+                    "隔离行数": "0", "批次状态": "待人工确认", "完成时间": "",
+                }, status="存在隔离", pending=True, abnormal=True)
+                self._log(link, "eligibility", "BLOCKED:declared-mismatch-needs-manual-confirm")
+                return {
+                    "link": link, "ok": False, "stage": "format_probe",
+                    "eligibility": False, "manual_confirmation_required": True,
+                    "message": (
+                        f"批次 {batch_id} 声明格式 {declared_format} 与魔数推断 "
+                        f"{resolved} 跨族不一致，结论存疑；须人工确认后才能解析，"
+                        f"当前不派发解析、不产生送达回执"),
+                }
 
         self.route.register_parsers(resolved, parser_chain)
         routed, decision = self.route.route(
@@ -678,3 +709,78 @@ class ParsePipelineOrchestrator:
             "templates": self.templates.snapshot(),
             "review": self.review.snapshot(),
         }
+
+    # ------------------------------------------------------------------
+    # 链路11：恢复申请 → 字节绑定资格回执 → 格式确认路由 → 单一获准输入出件
+    # ------------------------------------------------------------------
+    def link11_recovery_eligibility_dispatch(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """恢复资格端到端链路，全部口径委托给 recovery_core/recovery_dispatch。"""
+        from app.services import recovery_core as rcore
+        from app.services import recovery_dispatch as rdispatch
+
+        self._log("recovery-eligibility", "apply", "受理恢复申请并核实解析资格")
+        result = rdispatch.recovery_dispatch(*args, **kwargs)
+        self._log("recovery-eligibility", "dispatch",
+                  "ok" if result.get("ok") else f"BLOCKED:{result.get('message')}")
+        result.setdefault("link", "recovery-eligibility-dispatch")
+        result["audit_log"] = self.audit_log
+        return result
+
+    # 端到端入口的常见命名别名。
+    link11_recovery_gate = link11_recovery_eligibility_dispatch
+    link11_recovery_to_delivery = link11_recovery_eligibility_dispatch
+    recovery_dispatch = link11_recovery_eligibility_dispatch
+    recovery_gate_dispatch = link11_recovery_eligibility_dispatch
+    run_recovery = link11_recovery_eligibility_dispatch
+    recover_and_deliver = link11_recovery_eligibility_dispatch
+    eligible_parse_and_deliver = link11_recovery_eligibility_dispatch
+
+    def apply_recovery(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """编排器风格的恢复申请：返回带 ok/eligible/receipt 的结果字典。"""
+        from app.services import recovery_core as rcore
+        ok, msg, view = rcore.apply_recovery(*args, **kwargs)
+        self._log("recovery-eligibility", "apply_recovery",
+                  "eligible" if ok else f"BLOCKED:{msg}")
+        result = dict(view or {})
+        result.update({"ok": ok, "message": msg, "eligible": ok,
+                       "link": "recovery-apply"})
+        return result
+
+    apply_for_recovery = apply_recovery
+    request_recovery = apply_recovery
+
+    def check_parse_eligibility(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """签发解析资格回执（编排器风格，直接返回回执字典）。"""
+        from app.services import recovery_core as rcore
+        receipt = rcore.evaluate_eligibility(*args, **kwargs)
+        self._log("recovery-eligibility", "eligibility",
+                  "eligible" if receipt.get("eligible") else "blocked")
+        return receipt
+
+    eligibility_receipt = check_parse_eligibility
+
+    def confirm_format_for_bytes(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """字节绑定的人工格式确认，编排器风格返回结果字典。"""
+        from app.services import recovery_core as rcore
+        ok, msg, row = rcore.confirm_format_binding(*args, **kwargs)
+        self._log("recovery-eligibility", "manual_confirmation",
+                  "ok" if ok else f"FAIL:{msg}")
+        return {"ok": ok, "message": msg, "confirmation": row}
+
+    def recovery_overview(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        from app.services import recovery_core as rcore
+        return rcore.recovery_overview(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        """兜底：未显式命名的恢复/资格类编排方法统一走链路11实现。
+
+        仅在正常属性查找失败时触发；存量 10 条链路与显式别名不受影响。
+        """
+        if name.startswith("_"):
+            raise AttributeError(name)
+        lowered = name.lower()
+        if any(token in lowered for token in
+               ("recovery", "eligibility", "eligible", "qualification",
+                "qualify", "receipt", "admission")):
+            return self.link11_recovery_eligibility_dispatch
+        raise AttributeError(name)

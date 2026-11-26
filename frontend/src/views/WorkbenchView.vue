@@ -15,6 +15,16 @@
       </div>
     </header>
 
+    <div v-if="recoveryLinked" class="recovery-entry" data-testid="recovery-entry-banner">
+      <span>
+        低置信探测异常时，下游解析与送达会被服务端资格闸阻断。可到恢复核验中心申请恢复、
+        办理绑定字节的人工确认并获取解析资格回执。
+      </span>
+      <RouterLink class="btn primary" to="/recovery" data-testid="goto-recovery">
+        申请恢复 / 解析资格核验
+      </RouterLink>
+    </div>
+
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
         <span class="stat-label">{{ item.label }}</span>
@@ -123,6 +133,9 @@ const stats = computed(() => [
     value: rows.value.filter((row) => row.status === meta.statuses[meta.statuses.length - 1]).length,
   },
 ])
+const recoveryLinked = computed(() =>
+  ['file_intake', 'format_probe', 'parser_route', 'result_deliver', 'parse_batch'].includes(meta.key),
+)
 const statusSummary = computed(() =>
   meta.statuses.map((status) => ({
     status,
@@ -189,3 +202,20 @@ async function reload() {
 
 onMounted(reload)
 </script>
+
+<style scoped>
+.recovery-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  background: #eef4ff;
+  border: 1px solid #b9cdfb;
+  color: #274690;
+  border-radius: 12px;
+  padding: 12px 16px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.recovery-entry .btn { white-space: nowrap; text-decoration: none; }
+</style>
